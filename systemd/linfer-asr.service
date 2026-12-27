@@ -1,0 +1,15 @@
+[Unit]
+Description=DGX Spark — Cohere Transcribe 2.0 NVFP4 Speech-to-Text (lean-infer CUDA, < 1.8 GiB, :8002)
+After=network-online.target
+
+[Service]
+Type=simple
+User=th0rgal
+Group=th0rgal
+SupplementaryGroups=video render
+ExecStart=/usr/local/bin/linfer-serve --host 127.0.0.1 --port 8002 --asr-model /opt/spark/models/cohere-transcribe-2.0/cohere-transcribe-2.0.lcas --parallel 4
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

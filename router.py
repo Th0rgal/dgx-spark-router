@@ -10,11 +10,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import urllib.request, urllib.error
 
 BACKEND_PORT = 8001
-# Speech-to-text backend (Cohere Transcribe NVFP4, container vllm-asr). It runs
-# beside the chat model, so audio requests never trigger a model swap. They take
-# the shared GPU foreground lock like chat requests (pauses vanity, not qwen).
+# Speech-to-text backend (Cohere Transcribe 2.0 NVFP4, `linfer-asr.service` < 1.8 GiB).
+# Runs beside the chat model, so audio requests never trigger a model swap.
 ASR_PORT = 8002
 ASR_MODEL = "cohere-transcribe"
+# Persistent Handwriting / Math-to-LaTeX OCR specialist (`LightOnOCR-3-4B`, `spark-memory-ocr.service` :8003).
+OCR_PORT = 8003
+OCR_MODEL = "lighton-ocr-3-4b"
 ASR_MAX_CONCURRENCY = int(os.environ.get("ROUTER_ASR_MAX_CONCURRENCY", "2"))
 ASR_MAX_RETRIES = int(os.environ.get("ROUTER_ASR_MAX_RETRIES", "3"))
 ASR_HEALTH_WAIT_SEC = int(os.environ.get("ROUTER_ASR_HEALTH_WAIT_SEC", "150"))
@@ -63,10 +65,22 @@ CHATML_STOP_SEQUENCES = (
 )
 
 MODELS = {
-    "qwen3.8-flash-next": "qwen3.8-flash-next", "qwen3.8-flash": "qwen3.8-flash-next",
-    "flash-next": "qwen3.8-flash-next", "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next",
-    "orcarouter/qwen3.8-flash-next-uncensored-nvfp4": "qwen3.8-flash-next",
-    "qwen": "qwen3.8-flash-next", "qwen3.8": "qwen3.8-flash-next",
+    "qwen4-35b-a3b-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b-uncensored-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b-linfer": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b": "qwen4-35b-a3b-heretic-v3",
+    "qwen4": "qwen4-35b-a3b-heretic-v3",
+    "heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "heretic": "qwen4-35b-a3b-heretic-v3",
+    "os-software/qwen4-35b-a3b-uncensored-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "delamain21/qwen4-35b-a3b-uncensored-heretic-v3-nvfp4-basalt": "qwen4-35b-a3b-heretic-v3",
+    "builtin/private": "qwen4-35b-a3b-heretic-v3",
+    # Legacy aliases preserved seamlessly after retiring qwen3.8-flash-next (171 GiB + /swap-ple.img)
+    "qwen3.8-flash-next": "qwen4-35b-a3b-heretic-v3", "qwen3.8-flash": "qwen4-35b-a3b-heretic-v3",
+    "flash-next": "qwen4-35b-a3b-heretic-v3", "qwen3.8-flash-next-uncensored": "qwen4-35b-a3b-heretic-v3",
+    "orcarouter/qwen3.8-flash-next-uncensored-nvfp4": "qwen4-35b-a3b-heretic-v3",
+    "qwen": "qwen4-35b-a3b-heretic-v3", "qwen3.8": "qwen4-35b-a3b-heretic-v3",
 
     "leanstral-1.5": "leanstral-1.5", "leanstral": "leanstral-1.5", "leanstral-15": "leanstral-1.5",
     "leanstral-1-5": "leanstral-1.5", "leanstral-1.5-119b": "leanstral-1.5",
@@ -78,13 +92,14 @@ MODELS = {
     "orcarouter/glm-5.3-flash-uncensored-nvfp4": "glm-5.3-flash",
 }
 
-VALID_MODELS = {"qwen3.8-flash-next", "leanstral-1.5", "glm-5.3-flash"}
+VALID_MODELS = {"qwen4-35b-a3b-heretic-v3", "leanstral-1.5", "glm-5.3-flash"}
 
 MODEL_INFO = [
-    {"id": "qwen3.8-flash-next", "object": "model", "canonical": "qwen3.8-flash-next"},
+    {"id": "qwen4-35b-a3b-heretic-v3", "object": "model", "canonical": "qwen4-35b-a3b-heretic-v3"},
     {"id": "leanstral-1.5-119b-a6b", "object": "model", "canonical": "leanstral-1.5"},
     {"id": "glm-5.3-flash", "object": "model", "canonical": "glm-5.3-flash"},
     {"id": ASR_MODEL, "object": "model", "canonical": ASR_MODEL, "type": "audio-transcription"},
+    {"id": OCR_MODEL, "object": "model", "canonical": OCR_MODEL, "type": "ocr"},
 ]
 
 class Router:
@@ -708,6 +723,35 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             req_tmp.close()
 
+    def _proxy_ocr(self):
+        """Forward /v1/ocr and /v1/lora/reload to persistent LightOnOCR-3-4B (:8003) without swapping chat."""
+        length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(length) if length > 0 else b""
+        self._req_model = OCR_MODEL
+        req = urllib.request.Request(f"http://127.0.0.1:{OCR_PORT}{self.path}", data=body, method='POST')
+        for k, v in self.headers.items():
+            if k.lower() not in ('host', 'content-length', 'connection', 'transfer-encoding'):
+                req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                resp_body = r.read()
+                ctype = r.headers.get('Content-Type', 'application/json')
+                status = r.status
+        except urllib.error.HTTPError as e:
+            resp_body = e.read()
+            ctype = e.headers.get('Content-Type', 'application/json') if e.headers else 'application/json'
+            status = e.code
+        except Exception as e:
+            resp_body = json.dumps({"error": {"message": f"OCR backend unavailable: {e}"}}).encode()
+            ctype = 'application/json'
+            status = 503
+        self.send_response(status)
+        self._cors()
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
     def do_POST(self):
         if not self._authorized():
             return self._reject()
@@ -715,6 +759,8 @@ class Handler(BaseHTTPRequestHandler):
             with Foreground():
                 if self.path.startswith('/v1/audio/'):
                     self._proxy_audio()
+                elif self.path.startswith('/v1/ocr') or self.path.startswith('/v1/lora/'):
+                    self._proxy_ocr()
                 else:
                     self._post_with_gpu()
         except OSError:
@@ -726,7 +772,7 @@ class Handler(BaseHTTPRequestHandler):
         if '/chat/completions' in self.path:
             try:
                 data = json.loads(body)
-                requested = data.get('model', 'qwen3.8-flash-next')
+                requested = data.get('model', 'qwen4-35b-a3b-heretic-v3')
                 self._req_model = requested
                 try:
                     _msgs = data.get('messages') or []
@@ -888,10 +934,12 @@ class Handler(BaseHTTPRequestHandler):
                                 'none': 'low', 'minimal': 'low', 'low': 'low', 'medium': 'high',
                                 'high': 'high', 'xhigh': 'max', 'max': 'max'}.get(str(effort).lower(), 'max'))
                             data.pop('reasoning_effort', None)
-                    elif data['model'] == 'qwen3.8-flash-next' and effort is not None:
-                        # The qwen3.8 chat template only accepts low/medium/xhigh.
-                        data['reasoning_effort'] = {'none': 'low', 'minimal': 'low',
-                            'high': 'xhigh'}.get(str(effort).lower(), str(effort).lower())
+                    elif data['model'] == 'qwen4-35b-a3b-heretic-v3' and effort is not None:
+                        # linfer-serve accepts off/none, low/minimal, medium, high, xhigh/max.
+                        data['reasoning_effort'] = {
+                            'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low',
+                            'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+                        }.get(str(effort).lower(), str(effort).lower())
                     body = json.dumps(data).encode()
                     if is_stream:
                         conn = None
@@ -989,8 +1037,8 @@ if __name__ == "__main__":
     print("=" * 50)
     print("Multi-Model Router for DGX Spark")
     print("=" * 50)
-    print(f"Models: qwen3.8-flash-next, leanstral-1.5-119b-a6b, glm-5.3-flash (chat), {ASR_MODEL} (/v1/audio/transcriptions)")
-    print(f"Aliases: qwen, qwen3.8, qwen3.8-flash, flash-next, leanstral, lean4, proving, glm")
+    print(f"Models: qwen4-35b-a3b-heretic-v3, leanstral-1.5-119b-a6b, glm-5.3-flash (chat), {ASR_MODEL} (:8002), {OCR_MODEL} (:8003)")
+    print(f"Aliases: qwen4, heretic-v3, qwen, qwen3.8-flash-next, flash-next, leanstral, lean4, proving, glm")
     print(f"Current: {router.current}")
     print(f"Listening: http://0.0.0.0:{ROUTER_PORT}")
     print(f"Mesh: http://10.88.0.2:{ROUTER_PORT}/v1/chat/completions")

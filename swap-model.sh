@@ -27,6 +27,11 @@ declare -A SPARKLAB_UNITS
 SPARKLAB_UNITS[glm-5.3-flash]="sparklab-glm53.service"
 SPARKLAB_READY_ATTEMPTS=900   # x2 s
 
+# LeanInfer native Blackwell sm_121a NVFP4 CUDA engine; model key -> systemd unit.
+declare -A LINFER_UNITS
+LINFER_UNITS[qwen4-35b-a3b-heretic-v3]="linfer-heretic.service"
+LINFER_READY_ATTEMPTS=120     # x1 s (< 4s cold start)
+
 
 
 is_vllm_model() {
@@ -37,6 +42,7 @@ is_vllm_model() {
 
 usage() {
     echo "Usage: $0 <model-name|status|stop>"
+    echo "lean-infer models: ${!LINFER_UNITS[*]}"
     echo "llama.cpp models: ${!MODELS[*]}"
     echo "vLLM models: $(vllm_keys)"
     echo "SparkLab models: ${!SPARKLAB_UNITS[*]}"
@@ -50,6 +56,13 @@ get_status() {
     docker_running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -x "$VLLM_CONTAINER" || true)
 
     local key
+    for key in "${!LINFER_UNITS[@]}"; do
+        if systemctl is-active -q "${LINFER_UNITS[$key]}"; then
+            echo "{\"status\":\"running\",\"model\":\"$key\",\"backend\":\"lean-infer\"}"
+            return
+        fi
+    done
+
     for key in "${!SPARKLAB_UNITS[@]}"; do
         if systemctl is-active -q "${SPARKLAB_UNITS[$key]}"; then
             echo "{\"status\":\"running\",\"model\":\"$key\",\"backend\":\"sparklab\"}"
@@ -97,10 +110,44 @@ stop_sparklab() {
     return 0
 }
 
+stop_linfer() {
+    local unit
+    for unit in "${LINFER_UNITS[@]}"; do
+        systemctl is-active -q "$unit" && sudo -n systemctl stop "$unit"
+    done
+    return 0
+}
+
 stop_all() {
+    stop_linfer
     stop_llama
     stop_vllm
     stop_sparklab
+}
+
+start_linfer_model() {
+    local key="$1" unit="${LINFER_UNITS[$1]}"
+    local model_file="${LINFER_HERETIC_MODEL:-/opt/spark/models/heretic-v3/heretic-v3-nvfp4-had64.linfer}"
+    if [ ! -x /usr/local/bin/linfer-serve ] || [ ! -f "$model_file" ]; then
+        echo "{\"status\":\"error\",\"message\":\"linfer-serve or packed checkpoint missing for $key ($model_file)\"}"
+        return 1
+    fi
+    stop_all
+    sudo -n systemctl start "$unit"
+    for i in $(seq 1 "$LINFER_READY_ATTEMPTS"); do
+        if curl -sf "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"model_ready": *true'; then
+            echo "{\"status\":\"ready\",\"model\":\"$key\",\"port\":$PORT}"
+            exit 0
+        fi
+        systemctl is-active -q "$unit" || {
+            echo "{\"status\":\"error\",\"message\":\"$unit exited unexpectedly\"}"
+            exit 1
+        }
+        sleep 1
+    done
+    sudo -n systemctl stop "$unit"
+    echo '{"status":"timeout"}'
+    exit 1
 }
 
 start_sparklab_model() {
@@ -204,7 +251,9 @@ esac
 
 MODEL_NAME="$1"
 
-if is_vllm_model "$MODEL_NAME"; then
+if [ -n "${LINFER_UNITS[$MODEL_NAME]+x}" ]; then
+    start_linfer_model "$MODEL_NAME"
+elif is_vllm_model "$MODEL_NAME"; then
     start_vllm_model "$MODEL_NAME"
 elif [ -n "${SPARKLAB_UNITS[$MODEL_NAME]+x}" ]; then
     start_sparklab_model "$MODEL_NAME"

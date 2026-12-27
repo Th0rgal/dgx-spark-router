@@ -7,7 +7,7 @@
   - Non-blocking SSE reverse-proxy splice (`relayHttpStream` + `leansys_verify_stream_relay`) with
     prompt-proportional prefill deadlines (`spark_prefill_budget_ms`), `: keepalive\n\n` frame-boundary
     heartbeats, and instant `closeFd upstreamFd` on downstream client disconnect.
-  - Model alias resolution (`qwen3.8-flash-next`, `leanstral-1.5`, `glm-5.3-flash`), `SWAP_GRACE_SEC`
+  - Model alias resolution (`qwen4-35b-a3b-heretic-v3`, `leanstral-1.5`, `glm-5.3-flash`), `SWAP_GRACE_SEC`
     anti-thrashing (`503 Service Unavailable` + `Retry-After`), and `-pgid` `ChildGroup` swap execution.
   - Unified GPU permit status & revocation (`spark_gpu_permit_gate`) across active swaps, chat `:8001`,
     and ASR `:8002`, plus ChatML sentinel stripping (`<|im_end|>`, `<|im_start|>`, `</|im_end|>`, `</|im_start|>`).
@@ -30,7 +30,7 @@ open Spark.Kernel
 /-- Canonical chat models managed on DGX Spark (`1..3`, `0` = none). -/
 inductive SparkModel where
   | none
-  | qwen38FlashNext
+  | qwen4HereticV3
   | leanstral15
   | glm53Flash
   deriving Repr, DecidableEq, Inhabited
@@ -39,31 +39,36 @@ namespace SparkModel
 
 @[inline]
 def toId : SparkModel → UInt8
-  | .none            => 0
-  | .qwen38FlashNext => 1
-  | .leanstral15     => 2
-  | .glm53Flash      => 3
+  | .none           => 0
+  | .qwen4HereticV3 => 1
+  | .leanstral15    => 2
+  | .glm53Flash     => 3
 
 @[inline]
 def ofId : UInt8 → SparkModel
-  | 1 => .qwen38FlashNext
+  | 1 => .qwen4HereticV3
   | 2 => .leanstral15
   | 3 => .glm53Flash
   | _ => .none
 
 def canonicalName : SparkModel → String
-  | .none            => ""
-  | .qwen38FlashNext => "qwen3.8-flash-next"
-  | .leanstral15     => "leanstral-1.5"
-  | .glm53Flash      => "glm-5.3-flash"
+  | .none           => ""
+  | .qwen4HereticV3 => "qwen4-35b-a3b-heretic-v3"
+  | .leanstral15    => "leanstral-1.5"
+  | .glm53Flash     => "glm-5.3-flash"
 
 /-- Resolve user/client model strings and aliases (case-insensitive) to a canonical `SparkModel`. -/
 def resolveAlias (raw : String) : Option SparkModel :=
   let s := raw.trimAscii.toString.toLower
-  if s.isEmpty || s == "qwen3.8-flash-next" || s == "qwen3.8-flash" || s == "flash-next" ||
+  if s.isEmpty || s == "qwen4-35b-a3b-heretic-v3" || s == "qwen4-35b-a3b-uncensored-heretic-v3" ||
+     s == "qwen4-35b-a3b-linfer" || s == "qwen4-35b-a3b" || s == "qwen4-35b" || s == "qwen4" ||
+     s == "heretic-v3" || s == "heretic" ||
+     s == "os-software/qwen4-35b-a3b-uncensored-heretic-v3" ||
+     s == "delamain21/qwen4-35b-a3b-uncensored-heretic-v3-nvfp4-basalt" ||
+     s == "qwen3.8-flash-next" || s == "qwen3.8-flash" || s == "flash-next" ||
      s == "qwen3.8-flash-next-uncensored" || s == "orcarouter/qwen3.8-flash-next-uncensored-nvfp4" ||
      s == "qwen" || s == "qwen3.8" || s == "builtin/private" then
-    some .qwen38FlashNext
+    some .qwen4HereticV3
   else if s == "leanstral-1.5" || s == "leanstral" || s == "leanstral-15" || s == "leanstral-1-5" ||
           s == "leanstral-1.5-119b" || s == "leanstral-1.5-119b-a6b" || s == "leanstral-1.5-nvfp4" ||
           s == "lean4" || s == "proving" then
@@ -109,7 +114,7 @@ def normalizeChatPayload (rawBody : ByteSlice) (m : SparkModel) (defaultEffort :
   let hasEffort := (JsonTape.lookupSlice? tape "reasoning_effort").isSome ||
                    (JsonTape.lookupSlice? tape "chat_template_kwargs").isSome
   let finalStr :=
-    if !hasEffort && !defaultEffort.isEmpty && (m == .qwen38FlashNext || m == .glm53Flash) then
+    if !hasEffort && !defaultEffort.isEmpty && (m == .qwen4HereticV3 || m == .glm53Flash) then
       let trimmed := withModel.trimAscii.toString
       if trimmed.startsWith "{" && trimmed.length > 2 then
         if m == .glm53Flash then
@@ -233,14 +238,15 @@ def buildJsonWire (status : Nat) (jsonBody : String) (retryAfterSec? : Option UI
 
 /-- Build the `/v1/models` OpenAI-compatible JSON catalog reflecting the active model. -/
 def renderModelsJson (active : SparkModel) : String :=
-  let qAct := if active == .qwen38FlashNext then "true" else "false"
+  let qAct := if active == .qwen4HereticV3 then "true" else "false"
   let lAct := if active == .leanstral15 then "true" else "false"
   let gAct := if active == .glm53Flash then "true" else "false"
   "{\"object\":\"list\",\"data\":[" ++
-    s!"\{\"id\":\"qwen3.8-flash-next\",\"object\":\"model\",\"canonical\":\"qwen3.8-flash-next\",\"active\":{qAct}}," ++
+    s!"\{\"id\":\"qwen4-35b-a3b-heretic-v3\",\"object\":\"model\",\"canonical\":\"qwen4-35b-a3b-heretic-v3\",\"active\":{qAct}}," ++
     s!"\{\"id\":\"leanstral-1.5-119b-a6b\",\"object\":\"model\",\"canonical\":\"leanstral-1.5\",\"active\":{lAct}}," ++
     s!"\{\"id\":\"glm-5.3-flash\",\"object\":\"model\",\"canonical\":\"glm-5.3-flash\",\"active\":{gAct}}," ++
-    "{\"id\":\"cohere-transcribe\",\"object\":\"model\",\"canonical\":\"cohere-transcribe\",\"type\":\"audio-transcription\",\"active\":true}" ++
+    "{\"id\":\"cohere-transcribe\",\"object\":\"model\",\"canonical\":\"cohere-transcribe\",\"type\":\"audio-transcription\",\"active\":true}," ++
+    "{\"id\":\"lighton-ocr-3-4b\",\"object\":\"model\",\"canonical\":\"lighton-ocr-3-4b\",\"type\":\"ocr\",\"active\":true}" ++
   "]}"
 
 /-- Evaluate the unified GPU background permit gate (`spark_gpu_permit_gate`) on current daemon state. -/
@@ -289,7 +295,7 @@ def handleClientConnection (cfg : DaemonConfig) (stRef : IO.Ref DaemonState) (cl
 
     if req.method == "POST" && (cleanPath == "/v1/chat/completions" || cleanPath == "/v1/completions") then
       let tape := JsonTape.indexJsonObject req.bodySlice
-      let reqModelRaw := (JsonTape.lookupString? tape "model").getD "qwen3.8-flash-next"
+      let reqModelRaw := (JsonTape.lookupString? tape "model").getD "qwen4-35b-a3b-heretic-v3"
       let isStream := (JsonTape.lookupBool? tape "stream").getD false
       let some targetModel := SparkModel.resolveAlias reqModelRaw
         | do
@@ -452,7 +458,9 @@ def runSelfTest : IO UInt32 := do
     return 1
 
   -- 2. Alias resolution + ChatML sentinel stripping + `reasoning_effort` injection
-  if SparkModel.resolveAlias "builtin/private" != some .qwen38FlashNext ||
+  if SparkModel.resolveAlias "builtin/private" != some .qwen4HereticV3 ||
+     SparkModel.resolveAlias "heretic-v3" != some .qwen4HereticV3 ||
+     SparkModel.resolveAlias "qwen3.8-flash-next" != some .qwen4HereticV3 ||
      SparkModel.resolveAlias "leanstral" != some .leanstral15 ||
      SparkModel.resolveAlias "glm5" != some .glm53Flash ||
      (SparkModel.resolveAlias "gpt-99-unknown").isSome then
@@ -462,8 +470,8 @@ def runSelfTest : IO UInt32 := do
   if stripChatMlText dirtyResp != "{\"choices\":[{\"message\":{\"content\":\"Solved!\"}}]}" then
     IO.eprintln "[spark-daemon] FAIL: stripChatMlText failed"
     return 1
-  let normQwen := String.fromUTF8! (normalizeChatPayload (ByteSlice.ofString "{\"model\":\"qwen\",\"messages\":[]}") .qwen38FlashNext)
-  if (normQwen.splitOn "\"model\":\"qwen3.8-flash-next\"").length ≤ 1 ||
+  let normQwen := String.fromUTF8! (normalizeChatPayload (ByteSlice.ofString "{\"model\":\"qwen\",\"messages\":[]}") .qwen4HereticV3)
+  if (normQwen.splitOn "\"model\":\"qwen4-35b-a3b-heretic-v3\"").length ≤ 1 ||
      (normQwen.splitOn "\"reasoning_effort\":\"low\"").length ≤ 1 then
     IO.eprintln s!"[spark-daemon] FAIL: normalizeChatPayload unexpected: {normQwen}"
     return 1
@@ -497,7 +505,7 @@ def runSelfTest : IO UInt32 := do
     | do discard <| closeFd mockVllmFd; IO.eprintln "[spark-daemon] FAIL: tcpListen router"; return 1
   let now0 : UInt64 := ((← IO.monoNanosNow) / 1000000).toUInt64
   let stRef ← IO.mkRef ({
-    currentModel := .qwen38FlashNext
+    currentModel := .qwen4HereticV3
     lastUsedMonoMs := now0
     lastIdleMonoMs := now0
   } : DaemonState)
@@ -561,7 +569,7 @@ def runSelfTest : IO UInt32 := do
   discard <| closeFd mockVllmFd
 
   if (healthBody.splitOn "\"spark-daemon-lean\"").length ≤ 1 ||
-     (modelsBody.splitOn "\"qwen3.8-flash-next\"").length ≤ 1 ||
+     (modelsBody.splitOn "\"qwen4-35b-a3b-heretic-v3\"").length ≤ 1 ||
      (sseStr.splitOn ": keepalive\n\n").length ≤ 2 ||
      (sseStr.splitOn "data: [DONE]\n\n").length ≤ 1 ||
      (busyStr.splitOn "503 Service Unavailable").length ≤ 1 ||
