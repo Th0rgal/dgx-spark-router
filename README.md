@@ -8,13 +8,14 @@ instance.
 
 | Primary `model` name | Aliases | Backend | Notes |
 |---|---|---|---|
-| **`qwen3.8-flash-next`** | `qwen`, `qwen3.8`, `qwen3.8-flash`, `flash-next`, full HF repo ID | vLLM (NVFP4, container `vllm-backend`, port 8001) | 125B/6B-active MoE, 256K context, MTP speculative decoding; cold start ~15 min |
+| **`qwen4-35b-a3b-heretic-v3`** | `qwen4`, `heretic-v3`, `qwen`, `qwen3.8-flash-next`, `flash-next`, `builtin/private` | **lean-infer** (`linfer-heretic.service`, Blackwell `sm_121a` NVFP4 + 27L Qwen4 ViT + distilled `DFlash 2` + `Engram`, port 8001) | 35B/3B-active MoE + multimodal ViT + 64K+ INT8 QSA KV + device-resident CUDA Graph speculative decode; cold start `< 4 s` |
 | **`leanstral-1.5-119b-a6b`** | `leanstral`, `leanstral-1.5`, `lean4`, `proving` | llama.cpp (GGUF NVFP4, port 8001) | Lean 4 proving, tool calls via `chat-templates/leanstral-1.5.jinja`; 128K context; load ~3.6 min. Weights: `Frosty40/Leanstral-1.5-119B-A6B-GGUF-NVFP4` in `~/models` |
 | **`glm-5.3-flash`** | `glm`, `glm-5.3`, `glm5`, full HF repo ID | **SparkLab** native engine (not vLLM), NVMe expert streaming, port 8001 | GLM-5.3-Flash-Uncensored-NVFP4, 320B/18B-active, text + image input; ~4-5 tok/s, 8K context, load ~35 s. See [`sparklab/README.md`](sparklab/README.md) |
-| **`cohere-transcribe`** | | vLLM (`Cohere Transcribe 2.0`, container `vllm-asr-v2`, port 8002) | `/v1/audio/transcriptions` only; see [`asr/README.md`](asr/README.md) |
+| **`cohere-transcribe`** | `cohere-transcribe-2.0` | **lean-infer** (`linfer-asr.service`, `< 1.8 GiB` CUDA, port 8002) | `/v1/audio/transcriptions` (JSON, text, verbose_json + 10 ms CTC word timestamps, SSE) |
+| **`lighton-ocr-3-4b`** | `thomas-handwriting-specialist` | **lean-infer** (`spark-memory-ocr.service`, `< 250 ms/page` CUDA + hot-swappable LoRA, port 8003) | `/v1/ocr` and `/v1/lora/reload` |
 
 An unknown `model` is rejected with `Unknown model: <name>`. A request without
-`model` uses `qwen3.8-flash-next`. Audio requests never swap the chat model.
+`model` uses `qwen4-35b-a3b-heretic-v3` (`qwen3.8-flash-next` and `/swap-ple.img` were retired in December 2026; legacy `qwen3.8-flash-next` aliases map seamlessly to `qwen4-35b-a3b-heretic-v3`). Audio and OCR requests never swap the chat model.
 
 A loaded chat model that served a request in the last `ROUTER_SWAP_GRACE_SEC`
 (600 s) is not evicted: a request for another chat model gets `503` with

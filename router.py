@@ -10,11 +10,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import urllib.request, urllib.error
 
 BACKEND_PORT = 8001
-# Speech-to-text backend (Cohere Transcribe NVFP4, container vllm-asr). It runs
-# beside the chat model, so audio requests never trigger a model swap. They take
-# the shared GPU foreground lock like chat requests (pauses vanity, not qwen).
+# Speech-to-text backend (Cohere Transcribe 2.0 NVFP4, `linfer-asr.service` < 1.8 GiB).
+# Runs beside the chat model, so audio requests never trigger a model swap.
 ASR_PORT = 8002
 ASR_MODEL = "cohere-transcribe"
+# Persistent Handwriting / Math-to-LaTeX OCR specialist (`LightOnOCR-3-4B`, `spark-memory-ocr.service` :8003).
+OCR_PORT = 8003
+OCR_MODEL = "lighton-ocr-3-4b"
 ASR_MAX_CONCURRENCY = int(os.environ.get("ROUTER_ASR_MAX_CONCURRENCY", "2"))
 ASR_MAX_RETRIES = int(os.environ.get("ROUTER_ASR_MAX_RETRIES", "3"))
 ASR_HEALTH_WAIT_SEC = int(os.environ.get("ROUTER_ASR_HEALTH_WAIT_SEC", "150"))
@@ -63,10 +65,22 @@ CHATML_STOP_SEQUENCES = (
 )
 
 MODELS = {
-    "qwen3.8-flash-next": "qwen3.8-flash-next", "qwen3.8-flash": "qwen3.8-flash-next",
-    "flash-next": "qwen3.8-flash-next", "qwen3.8-flash-next-uncensored": "qwen3.8-flash-next",
-    "orcarouter/qwen3.8-flash-next-uncensored-nvfp4": "qwen3.8-flash-next",
-    "qwen": "qwen3.8-flash-next", "qwen3.8": "qwen3.8-flash-next",
+    "qwen4-35b-a3b-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b-uncensored-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b-linfer": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b-a3b": "qwen4-35b-a3b-heretic-v3",
+    "qwen4-35b": "qwen4-35b-a3b-heretic-v3",
+    "qwen4": "qwen4-35b-a3b-heretic-v3",
+    "heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "heretic": "qwen4-35b-a3b-heretic-v3",
+    "os-software/qwen4-35b-a3b-uncensored-heretic-v3": "qwen4-35b-a3b-heretic-v3",
+    "delamain21/qwen4-35b-a3b-uncensored-heretic-v3-nvfp4-basalt": "qwen4-35b-a3b-heretic-v3",
+    "builtin/private": "qwen4-35b-a3b-heretic-v3",
+    # Legacy aliases preserved seamlessly after retiring qwen3.8-flash-next (171 GiB + /swap-ple.img)
+    "qwen3.8-flash-next": "qwen4-35b-a3b-heretic-v3", "qwen3.8-flash": "qwen4-35b-a3b-heretic-v3",
+    "flash-next": "qwen4-35b-a3b-heretic-v3", "qwen3.8-flash-next-uncensored": "qwen4-35b-a3b-heretic-v3",
+    "orcarouter/qwen3.8-flash-next-uncensored-nvfp4": "qwen4-35b-a3b-heretic-v3",
+    "qwen": "qwen4-35b-a3b-heretic-v3", "qwen3.8": "qwen4-35b-a3b-heretic-v3",
 
     "leanstral-1.5": "leanstral-1.5", "leanstral": "leanstral-1.5", "leanstral-15": "leanstral-1.5",
     "leanstral-1-5": "leanstral-1.5", "leanstral-1.5-119b": "leanstral-1.5",
@@ -78,13 +92,14 @@ MODELS = {
     "orcarouter/glm-5.3-flash-uncensored-nvfp4": "glm-5.3-flash",
 }
 
-VALID_MODELS = {"qwen3.8-flash-next", "leanstral-1.5", "glm-5.3-flash"}
+VALID_MODELS = {"qwen4-35b-a3b-heretic-v3", "leanstral-1.5", "glm-5.3-flash"}
 
 MODEL_INFO = [
-    {"id": "qwen3.8-flash-next", "object": "model", "canonical": "qwen3.8-flash-next"},
+    {"id": "qwen4-35b-a3b-heretic-v3", "object": "model", "canonical": "qwen4-35b-a3b-heretic-v3"},
     {"id": "leanstral-1.5-119b-a6b", "object": "model", "canonical": "leanstral-1.5"},
     {"id": "glm-5.3-flash", "object": "model", "canonical": "glm-5.3-flash"},
     {"id": ASR_MODEL, "object": "model", "canonical": ASR_MODEL, "type": "audio-transcription"},
+    {"id": OCR_MODEL, "object": "model", "canonical": OCR_MODEL, "type": "ocr"},
 ]
 
 class Router:
@@ -405,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
         why = getattr(self, '_req_error', None)
         if why:
             extra += f" error={why[:80]!r}"
-        print(f"[{time.strftime('%H:%M:%S')}] {f % a} src={src} ua={ua}{extra}")
+        print(f"[{time.strftime('%H:%M:%S')}] {f % a} peer={self.client_address[0]}:{self.client_address[1]} src={src} ua={ua}{extra}")
 
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -500,6 +515,12 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', 0))
         content_type = self.headers.get('Content-Type', '')
         audio_source = (self.headers.get('X-Spark-Audio-Source') or '').strip().lower()
+        speaker_hdr = (
+            self.headers.get('X-Spark-Speaker-Id')
+            or self.headers.get('X-Orb-Username')
+            or ''
+        ).strip()
+        user_id_hdr = (self.headers.get('X-Orb-User-Id') or '').strip()
         opt_out = (self.headers.get('X-Spark-Voice-Capture') or '').strip().lower() in ('0', 'false', 'off', 'no')
         is_private_hdr = (self.headers.get('X-Spark-Voice-Private') or '').strip().lower() in ('1', 'true', 'yes', 'on')
         client_ip, _ = self._peer()
@@ -552,6 +573,8 @@ class Handler(BaseHTTPRequestHandler):
                         "model": fields.get("model") or ASR_MODEL,
                         "initial_transcript": "",
                         "client_source": audio_source or "personal-voice",
+                        "speaker_id": (speaker_hdr or fields.get("speaker_id") or fields.get("username") or "").strip() or None,
+                        "user_id": (user_id_hdr or fields.get("user_id") or "").strip(),
                         "user_agent": ua,
                         "client_ip": client_ip,
                         "status_code": 0,
@@ -708,6 +731,35 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             req_tmp.close()
 
+    def _proxy_ocr(self):
+        """Forward /v1/ocr and /v1/lora/reload to persistent LightOnOCR-3-4B (:8003) without swapping chat."""
+        length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(length) if length > 0 else b""
+        self._req_model = OCR_MODEL
+        req = urllib.request.Request(f"http://127.0.0.1:{OCR_PORT}{self.path}", data=body, method='POST')
+        for k, v in self.headers.items():
+            if k.lower() not in ('host', 'content-length', 'connection', 'transfer-encoding'):
+                req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                resp_body = r.read()
+                ctype = r.headers.get('Content-Type', 'application/json')
+                status = r.status
+        except urllib.error.HTTPError as e:
+            resp_body = e.read()
+            ctype = e.headers.get('Content-Type', 'application/json') if e.headers else 'application/json'
+            status = e.code
+        except Exception as e:
+            resp_body = json.dumps({"error": {"message": f"OCR backend unavailable: {e}"}}).encode()
+            ctype = 'application/json'
+            status = 503
+        self.send_response(status)
+        self._cors()
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(resp_body)))
+        self.end_headers()
+        self.wfile.write(resp_body)
+
     def do_POST(self):
         if not self._authorized():
             return self._reject()
@@ -715,6 +767,8 @@ class Handler(BaseHTTPRequestHandler):
             with Foreground():
                 if self.path.startswith('/v1/audio/'):
                     self._proxy_audio()
+                elif self.path.startswith('/v1/ocr') or self.path.startswith('/v1/lora/'):
+                    self._proxy_ocr()
                 else:
                     self._post_with_gpu()
         except OSError:
@@ -726,7 +780,7 @@ class Handler(BaseHTTPRequestHandler):
         if '/chat/completions' in self.path:
             try:
                 data = json.loads(body)
-                requested = data.get('model', 'qwen3.8-flash-next')
+                requested = data.get('model', 'qwen4-35b-a3b-heretic-v3')
                 self._req_model = requested
                 try:
                     _msgs = data.get('messages') or []
@@ -888,13 +942,16 @@ class Handler(BaseHTTPRequestHandler):
                                 'none': 'low', 'minimal': 'low', 'low': 'low', 'medium': 'high',
                                 'high': 'high', 'xhigh': 'max', 'max': 'max'}.get(str(effort).lower(), 'max'))
                             data.pop('reasoning_effort', None)
-                    elif data['model'] == 'qwen3.8-flash-next' and effort is not None:
-                        # The qwen3.8 chat template only accepts low/medium/xhigh.
-                        data['reasoning_effort'] = {'none': 'low', 'minimal': 'low',
-                            'high': 'xhigh'}.get(str(effort).lower(), str(effort).lower())
+                    elif data['model'] == 'qwen4-35b-a3b-heretic-v3' and effort is not None:
+                        # linfer-serve accepts off/none, low/minimal, medium, high, xhigh/max.
+                        data['reasoning_effort'] = {
+                            'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low',
+                            'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+                        }.get(str(effort).lower(), str(effort).lower())
                     body = json.dumps(data).encode()
                     if is_stream:
                         conn = None
+                        upstream = None
                         try:
                             conn = router.open_stream(self.path, 'POST', dict(self.headers), body)
                             # Poll upstream socket during prefill so we emit SSE keepalives
@@ -924,22 +981,25 @@ class Handler(BaseHTTPRequestHandler):
                                 self._send_sse_error(err_msg, code=f"http_{upstream.status}", err_type=err_type)
                                 return
 
+                            # Note: when upstream responds with `Connection: close` (e.g. linfer-serve),
+                            # `conn.getresponse()` transfers socket ownership to `upstream.fp` and sets
+                            # `conn.sock = None`. Poll `upstream.fp.fileno()` so both chunked keep-alive
+                            # and `Connection: close` SSE backends work identically.
+                            up_fd = upstream.fp.fileno() if upstream.fp is not None else (
+                                conn.sock.fileno() if conn.sock is not None else None
+                            )
                             at_boundary = True
                             while True:
-                                # Check BufferedReader's internal buffer without blocking on the socket:
-                                # vLLM flushes HTTP 200 chunked headers immediately before prefill, so a
-                                # blocking peek(1) here would stall through the entire 35-60s prefill
-                                # without emitting SSE keepalives.
                                 buffered = False
-                                if conn.sock is not None and upstream.fp is not None:
-                                    conn.sock.setblocking(False)
+                                if up_fd is not None and upstream.fp is not None:
+                                    os.set_blocking(up_fd, False)
                                     try:
                                         with contextlib.suppress(BlockingIOError):
                                             buffered = bool(upstream.fp.peek(1))
                                     finally:
-                                        conn.sock.setblocking(True)
-                                if not buffered:
-                                    rlist, _, _ = select.select([conn.sock], [], [], SSE_KEEPALIVE_SEC)
+                                        os.set_blocking(up_fd, True)
+                                if not buffered and up_fd is not None:
+                                    rlist, _, _ = select.select([up_fd], [], [], SSE_KEEPALIVE_SEC)
                                     if not rlist:
                                         if self._client_disconnected():
                                             self._req_error = "client disconnected mid-stream"
@@ -956,12 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
                                 self.wfile.flush()
                             return
                         except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
-                            # Downstream client hung up or timed out; close upstream so vLLM
+                            # Downstream client hung up or timed out; close upstream so backend
                             # cancels the in-flight sequence and release chat_lock immediately.
                             self._req_error = "client stream write timeout/reset"
                             return
                         except (http.client.HTTPException, OSError) as e:
-                            # Upstream vLLM crashed or reset mid-flight: clear cached state so
+                            # Upstream backend crashed or reset mid-flight: clear cached state so
                             # the next request checks health and relaunches if needed.
                             if not router._backend_alive():
                                 router.current = None
@@ -971,6 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
                                     self._send_sse_error(f"backend stream interrupted: {e}")
                             return
                         finally:
+                            if upstream is not None:
+                                with contextlib.suppress(Exception):
+                                    upstream.close()
                             if conn is not None:
                                 with contextlib.suppress(Exception):
                                     conn.close()
@@ -989,8 +1052,8 @@ if __name__ == "__main__":
     print("=" * 50)
     print("Multi-Model Router for DGX Spark")
     print("=" * 50)
-    print(f"Models: qwen3.8-flash-next, leanstral-1.5-119b-a6b, glm-5.3-flash (chat), {ASR_MODEL} (/v1/audio/transcriptions)")
-    print(f"Aliases: qwen, qwen3.8, qwen3.8-flash, flash-next, leanstral, lean4, proving, glm")
+    print(f"Models: qwen4-35b-a3b-heretic-v3, leanstral-1.5-119b-a6b, glm-5.3-flash (chat), {ASR_MODEL} (:8002), {OCR_MODEL} (:8003)")
+    print(f"Aliases: qwen4, heretic-v3, qwen, qwen3.8-flash-next, flash-next, leanstral, lean4, proving, glm")
     print(f"Current: {router.current}")
     print(f"Listening: http://0.0.0.0:{ROUTER_PORT}")
     print(f"Mesh: http://10.88.0.2:{ROUTER_PORT}/v1/chat/completions")

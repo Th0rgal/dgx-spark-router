@@ -15,7 +15,9 @@
 # To add a model: add its key to vllm_keys() and a case arm in vllm_config().
 
 vllm_keys() {
-    echo "qwen3.8-flash-next"
+    # qwen3.8-flash-next (171 GiB + /swap-ple.img 128 GiB) retired in favor of
+    # lean-infer `qwen4-35b-a3b-heretic-v3` (`linfer-heretic.service` on :8001).
+    echo ""
 }
 
 # Populate VR_* globals for the given model key. Returns nonzero for unknown keys.
