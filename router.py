@@ -951,6 +951,7 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.dumps(data).encode()
                     if is_stream:
                         conn = None
+                        upstream = None
                         try:
                             conn = router.open_stream(self.path, 'POST', dict(self.headers), body)
                             # Poll upstream socket during prefill so we emit SSE keepalives
@@ -980,22 +981,25 @@ class Handler(BaseHTTPRequestHandler):
                                 self._send_sse_error(err_msg, code=f"http_{upstream.status}", err_type=err_type)
                                 return
 
+                            # Note: when upstream responds with `Connection: close` (e.g. linfer-serve),
+                            # `conn.getresponse()` transfers socket ownership to `upstream.fp` and sets
+                            # `conn.sock = None`. Poll `upstream.fp.fileno()` so both chunked keep-alive
+                            # and `Connection: close` SSE backends work identically.
+                            up_fd = upstream.fp.fileno() if upstream.fp is not None else (
+                                conn.sock.fileno() if conn.sock is not None else None
+                            )
                             at_boundary = True
                             while True:
-                                # Check BufferedReader's internal buffer without blocking on the socket:
-                                # vLLM flushes HTTP 200 chunked headers immediately before prefill, so a
-                                # blocking peek(1) here would stall through the entire 35-60s prefill
-                                # without emitting SSE keepalives.
                                 buffered = False
-                                if conn.sock is not None and upstream.fp is not None:
-                                    conn.sock.setblocking(False)
+                                if up_fd is not None and upstream.fp is not None:
+                                    os.set_blocking(up_fd, False)
                                     try:
                                         with contextlib.suppress(BlockingIOError):
                                             buffered = bool(upstream.fp.peek(1))
                                     finally:
-                                        conn.sock.setblocking(True)
-                                if not buffered:
-                                    rlist, _, _ = select.select([conn.sock], [], [], SSE_KEEPALIVE_SEC)
+                                        os.set_blocking(up_fd, True)
+                                if not buffered and up_fd is not None:
+                                    rlist, _, _ = select.select([up_fd], [], [], SSE_KEEPALIVE_SEC)
                                     if not rlist:
                                         if self._client_disconnected():
                                             self._req_error = "client disconnected mid-stream"
@@ -1012,12 +1016,12 @@ class Handler(BaseHTTPRequestHandler):
                                 self.wfile.flush()
                             return
                         except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
-                            # Downstream client hung up or timed out; close upstream so vLLM
+                            # Downstream client hung up or timed out; close upstream so backend
                             # cancels the in-flight sequence and release chat_lock immediately.
                             self._req_error = "client stream write timeout/reset"
                             return
                         except (http.client.HTTPException, OSError) as e:
-                            # Upstream vLLM crashed or reset mid-flight: clear cached state so
+                            # Upstream backend crashed or reset mid-flight: clear cached state so
                             # the next request checks health and relaunches if needed.
                             if not router._backend_alive():
                                 router.current = None
@@ -1027,6 +1031,9 @@ class Handler(BaseHTTPRequestHandler):
                                     self._send_sse_error(f"backend stream interrupted: {e}")
                             return
                         finally:
+                            if upstream is not None:
+                                with contextlib.suppress(Exception):
+                                    upstream.close()
                             if conn is not None:
                                 with contextlib.suppress(Exception):
                                     conn.close()
