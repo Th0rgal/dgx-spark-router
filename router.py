@@ -420,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
         why = getattr(self, '_req_error', None)
         if why:
             extra += f" error={why[:80]!r}"
-        print(f"[{time.strftime('%H:%M:%S')}] {f % a} src={src} ua={ua}{extra}")
+        print(f"[{time.strftime('%H:%M:%S')}] {f % a} peer={self.client_address[0]}:{self.client_address[1]} src={src} ua={ua}{extra}")
 
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -515,6 +515,12 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', 0))
         content_type = self.headers.get('Content-Type', '')
         audio_source = (self.headers.get('X-Spark-Audio-Source') or '').strip().lower()
+        speaker_hdr = (
+            self.headers.get('X-Spark-Speaker-Id')
+            or self.headers.get('X-Orb-Username')
+            or ''
+        ).strip()
+        user_id_hdr = (self.headers.get('X-Orb-User-Id') or '').strip()
         opt_out = (self.headers.get('X-Spark-Voice-Capture') or '').strip().lower() in ('0', 'false', 'off', 'no')
         is_private_hdr = (self.headers.get('X-Spark-Voice-Private') or '').strip().lower() in ('1', 'true', 'yes', 'on')
         client_ip, _ = self._peer()
@@ -567,6 +573,8 @@ class Handler(BaseHTTPRequestHandler):
                         "model": fields.get("model") or ASR_MODEL,
                         "initial_transcript": "",
                         "client_source": audio_source or "personal-voice",
+                        "speaker_id": (speaker_hdr or fields.get("speaker_id") or fields.get("username") or "").strip() or None,
+                        "user_id": (user_id_hdr or fields.get("user_id") or "").strip(),
                         "user_agent": ua,
                         "client_ip": client_ip,
                         "status_code": 0,
