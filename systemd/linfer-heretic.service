@@ -9,6 +9,7 @@ Group=th0rgal
 SupplementaryGroups=video render
 Environment=LINFER_RESIDENT=cuda
 Environment=LINFER_DFLASH2=1
+Environment=LINFER_OMMA=all
 ExecStart=/usr/local/bin/linfer-serve --host 127.0.0.1 --port 8001 --model /opt/spark/models/heretic-v3/heretic-v3-nvfp4-had64.linfer --engram /opt/spark/models/heretic-v3/heretic-v3.engram --tokenizer /opt/spark/models/heretic-v3/tiktoken.model --mtp-width 8 --parallel 8
 Restart=on-failure
 RestartSec=3
