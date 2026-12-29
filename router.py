@@ -90,12 +90,33 @@ MODELS = {
     "glm-5.3-flash": "glm-5.3-flash", "glm": "glm-5.3-flash", "glm-5.3": "glm-5.3-flash",
     "glm5": "glm-5.3-flash", "glm-5.3-flash-uncensored": "glm-5.3-flash",
     "orcarouter/glm-5.3-flash-uncensored-nvfp4": "glm-5.3-flash",
+
+    "mistral-5-nano": "mistral-5-nano",
+    "mistral-5-nano-95b-a7b": "mistral-5-nano",
+    "mistral-5-nano-95b-a7b-mtp": "mistral-5-nano",
+    "mistral-5": "mistral-5-nano",
+    "nemochonk": "mistral-5-nano",
+    "nemochonk-nano": "mistral-5-nano",
+    "nemochonk-nano-95b-a7b": "mistral-5-nano",
+    "nemochonk-nano-95b-a7b-preview": "mistral-5-nano",
+    "mistralai/nemochonk-nano-95b-a7b-preview": "mistral-5-nano",
+    "mistral-5-nano-derisked": "mistral-5-nano",
+    "nemochonk-derisked": "mistral-5-nano",
+    "mistral-5-nano-uncensored": "mistral-5-nano",
 }
 
-VALID_MODELS = {"qwen4-35b-a3b-heretic-v3", "leanstral-1.5", "glm-5.3-flash"}
+MISTRAL5_DERISKED_ALIASES = {
+    "mistral-5-nano-derisked",
+    "nemochonk-derisked",
+    "mistral-5-nano-uncensored",
+}
+
+VALID_MODELS = {"qwen4-35b-a3b-heretic-v3", "mistral-5-nano", "leanstral-1.5", "glm-5.3-flash"}
 
 MODEL_INFO = [
     {"id": "qwen4-35b-a3b-heretic-v3", "object": "model", "canonical": "qwen4-35b-a3b-heretic-v3"},
+    {"id": "mistral-5-nano", "object": "model", "canonical": "mistral-5-nano"},
+    {"id": "mistral-5-nano-derisked", "object": "model", "canonical": "mistral-5-nano", "variant": "reversible-derisked"},
     {"id": "leanstral-1.5-119b-a6b", "object": "model", "canonical": "leanstral-1.5"},
     {"id": "glm-5.3-flash", "object": "model", "canonical": "glm-5.3-flash"},
     {"id": ASR_MODEL, "object": "model", "canonical": ASR_MODEL, "type": "audio-transcription"},
@@ -922,7 +943,11 @@ class Handler(BaseHTTPRequestHandler):
                     # validates the model field against --served-model-name and 404s
                     # on anything else, so aliases like "qwen"/"flash-next" must become
                     # the canonical id before forwarding. (llama.cpp ignores it.)
-                    data['model'] = canonical
+                    if canonical == "mistral-5-nano" and str(requested).lower() in MISTRAL5_DERISKED_ALIASES:
+                        # Same resident linfer-nemochonk.service process (0 ms swap), activating reversible runtime alpha.
+                        data['model'] = "mistral-5-nano-derisked"
+                    else:
+                        data['model'] = canonical
                     # qwen3.8-flash-next and glm-5.3-flash are reasoning models: they
                     # open a hidden <think> block. With no effort set they think at the
                     # top budget, so a request with a small max_tokens spends it all on
@@ -942,11 +967,17 @@ class Handler(BaseHTTPRequestHandler):
                                 'none': 'low', 'minimal': 'low', 'low': 'low', 'medium': 'high',
                                 'high': 'high', 'xhigh': 'max', 'max': 'max'}.get(str(effort).lower(), 'max'))
                             data.pop('reasoning_effort', None)
-                    elif data['model'] == 'qwen4-35b-a3b-heretic-v3' and effort is not None:
+                    elif canonical == 'qwen4-35b-a3b-heretic-v3' and effort is not None:
                         # linfer-serve accepts off/none, low/minimal, medium, high, xhigh/max.
                         data['reasoning_effort'] = {
                             'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low',
                             'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+                        }.get(str(effort).lower(), str(effort).lower())
+                    elif canonical == 'mistral-5-nano' and effort is not None:
+                        # Tekken v15 MODEL_SETTINGS accepts off/none (omits settings) or low/high/max.
+                        data['reasoning_effort'] = {
+                            'none': 'off', 'off': 'off', 'minimal': 'low', 'low': 'low',
+                            'medium': 'high', 'high': 'high', 'xhigh': 'max', 'max': 'max',
                         }.get(str(effort).lower(), str(effort).lower())
                     body = json.dumps(data).encode()
                     if is_stream:

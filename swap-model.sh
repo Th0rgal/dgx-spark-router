@@ -27,10 +27,20 @@ declare -A SPARKLAB_UNITS
 SPARKLAB_UNITS[glm-5.3-flash]="sparklab-glm53.service"
 SPARKLAB_READY_ATTEMPTS=900   # x2 s
 
-# LeanInfer native Blackwell sm_121a NVFP4 CUDA engine; model key -> systemd unit.
+# LeanInfer native Blackwell sm_121a NVFP4/MXFP4 CUDA engine; model key -> systemd unit & preflight requirements.
 declare -A LINFER_UNITS
 LINFER_UNITS[qwen4-35b-a3b-heretic-v3]="linfer-heretic.service"
-LINFER_READY_ATTEMPTS=120     # x1 s (< 4s cold start)
+LINFER_UNITS[mistral-5-nano]="linfer-nemochonk.service"
+
+declare -A LINFER_MODEL_FILES
+LINFER_MODEL_FILES[qwen4-35b-a3b-heretic-v3]="${LINFER_HERETIC_MODEL:-/opt/spark/models/heretic-v3/heretic-v3-nvfp4-had64.linfer}"
+LINFER_MODEL_FILES[mistral-5-nano]="${LINFER_NEMOCHONK_MODEL:-/opt/spark/models/mistral-5-nano/mistral-5-nano.lmn5}"
+
+declare -A LINFER_MIN_FREE_MIB
+LINFER_MIN_FREE_MIB[qwen4-35b-a3b-heretic-v3]=36864
+LINFER_MIN_FREE_MIB[mistral-5-nano]=63488
+
+LINFER_READY_ATTEMPTS=180     # x1 s (< 4s Heretic-v3, ~15s Mistral 5 Nano 95B)
 
 
 
@@ -125,18 +135,33 @@ stop_all() {
     stop_sparklab
 }
 
+mem_available_mib() {
+    awk '/^MemAvailable:/ { printf "%d\n", $2 / 1024; exit }' /proc/meminfo
+}
+
 start_linfer_model() {
     local key="$1" unit="${LINFER_UNITS[$1]}"
-    local model_file="${LINFER_HERETIC_MODEL:-/opt/spark/models/heretic-v3/heretic-v3-nvfp4-had64.linfer}"
-    if [ ! -x /usr/local/bin/linfer-serve ] || [ ! -f "$model_file" ]; then
+    local model_file="${LINFER_MODEL_FILES[$1]}"
+    local min_free_mib="${LINFER_MIN_FREE_MIB[$1]:-36864}"
+    if [ -z "$model_file" ] || [ ! -x /usr/local/bin/linfer-serve ] || [ ! -f "$model_file" ]; then
         echo "{\"status\":\"error\",\"message\":\"linfer-serve or packed checkpoint missing for $key ($model_file)\"}"
         return 1
     fi
     stop_all
+    local avail_mib=0
+    for _ in $(seq 1 15); do
+        avail_mib=$(mem_available_mib)
+        [ "$avail_mib" -ge "$min_free_mib" ] && break
+        sleep 1
+    done
+    if [ "$avail_mib" -lt "$min_free_mib" ]; then
+        echo "{\"status\":\"error\",\"message\":\"insufficient unified memory for $key: ${avail_mib} MiB available, need >= ${min_free_mib} MiB\"}"
+        return 1
+    fi
     sudo -n systemctl start "$unit"
     for i in $(seq 1 "$LINFER_READY_ATTEMPTS"); do
         if curl -sf "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q '"model_ready": *true'; then
-            echo "{\"status\":\"ready\",\"model\":\"$key\",\"port\":$PORT}"
+            echo "{\"status\":\"ready\",\"model\":\"$key\",\"port\":$PORT,\"mem_available_mib\":$(mem_available_mib)}"
             exit 0
         fi
         systemctl is-active -q "$unit" || {

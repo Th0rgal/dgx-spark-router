@@ -1,0 +1,19 @@
+[Unit]
+Description=DGX Spark — Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) MXFP4/MXFP8 + Pixtral ViT + MTP (lean-infer CUDA, :8001)
+After=network-online.target
+
+[Service]
+Type=simple
+User=th0rgal
+Group=th0rgal
+SupplementaryGroups=video render
+WorkingDirectory=/opt/spark/models/mistral-5-nano
+Environment=LINFER_RESIDENT=cuda
+Environment=LINFER_ZERO_COPY=0
+ExecStart=/usr/local/bin/linfer-serve --host 127.0.0.1 --port 8001 --model /opt/spark/models/mistral-5-nano/mistral-5-nano.lmn5 --tokenizer /opt/spark/models/mistral-5-nano/tekken.json --mtp-width 3 --parallel 8
+Restart=on-failure
+RestartSec=3
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
